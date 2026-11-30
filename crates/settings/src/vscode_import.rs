@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use util::ResultExt as _;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VsCodeSettingsSource {
@@ -900,16 +901,14 @@ impl VsCodeSettings {
                 let expand = self.read_bool("explorer.fileNesting.expand");
                 let patterns = self
                     .read_value("explorer.fileNesting.patterns")
-                    .and_then(|value| serde_json::from_value(value.clone()).ok());
-                if enabled.is_some() || expand.is_some() || patterns.is_some() {
-                    Some(FileNestingSettingsContent {
+                    .and_then(|value| HashMap::deserialize(value).log_err());
+                (enabled.is_some() || expand.is_some() || patterns.is_some()).then_some(
+                    FileNestingSettingsContent {
                         enabled,
                         expand,
                         patterns,
-                    })
-                } else {
-                    None
-                }
+                    },
+                )
             },
         };
 

@@ -56,7 +56,7 @@ use std::{
     collections::HashSet,
     ops::{Neg, Range},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 use svg_preview::svg_preview_view::SvgPreviewView;
@@ -99,6 +99,90 @@ const NEW_ENTRY_ID: ProjectEntryId = ProjectEntryId::MAX;
 struct FileNesting {
     child_to_parent: HashMap<ProjectEntryId, ProjectEntryId>,
     parents: HashSet<ProjectEntryId>,
+}
+
+/// Nesting computed per directory and reused while a directory's files stay
+/// the same. Matching the patterns against every file in the worktree is the
+/// expensive part, and `update_visible_entries` runs on every expand, collapse,
+/// and file system event, while usually only a few directories change.
+///
+/// Built for one set of patterns: replace it whenever the patterns change.
+#[derive(Default)]
+struct FileNestingCache {
+    worktrees: HashMap<WorktreeId, HashMap<Arc<RelPath>, DirFileNesting>>,
+}
+
+struct DirFileNesting {
+    files: Vec<(ProjectEntryId, Arc<RelPath>)>,
+    dirname: String,
+    pairs: Vec<(ProjectEntryId, ProjectEntryId)>,
+}
+
+impl FileNestingCache {
+    fn worktree_nesting(
+        &mut self,
+        patterns: &FileNestingPatterns,
+        snapshot: &WorktreeSnapshot,
+        hide_gitignore: bool,
+        hide_hidden: bool,
+    ) -> FileNesting {
+        let mut previous = self.worktrees.remove(&snapshot.id()).unwrap_or_default();
+        let mut current = HashMap::default();
+        let mut nesting = FileNesting::default();
+        // Every directory is covered, not only expanded ones, so that
+        // collapse/expand-all, reveal, and depth computation keep working
+        // inside collapsed subtrees.
+        for dir in snapshot.entries(true, 0).filter(|entry| entry.is_dir()) {
+            let files = nesting_candidates(snapshot, &dir.path, hide_gitignore, hide_hidden);
+            if files.len() < 2 {
+                continue;
+            }
+            let dirname = nesting_dirname(snapshot, &dir.path);
+            let dir_nesting = match previous.remove(dir.path.as_ref()) {
+                Some(cached) if cached.is_current(&files, dirname) => cached,
+                _ => DirFileNesting::compute(patterns, &files, dirname),
+            };
+            for &(child_id, parent_id) in &dir_nesting.pairs {
+                nesting.child_to_parent.insert(child_id, parent_id);
+                nesting.parents.insert(parent_id);
+            }
+            current.insert(dir.path.clone(), dir_nesting);
+        }
+        self.worktrees.insert(snapshot.id(), current);
+        nesting
+    }
+}
+
+impl DirFileNesting {
+    fn compute(patterns: &FileNestingPatterns, files: &[(&Entry, &str)], dirname: &str) -> Self {
+        let names: Vec<&str> = files.iter().map(|(_, name)| *name).collect();
+        let pairs = files
+            .iter()
+            .zip(patterns.nesting_parents(&names, dirname))
+            .filter_map(|((child, _), parent_index)| {
+                let (parent, _) = files.get(parent_index?)?;
+                Some((child.id, parent.id))
+            })
+            .collect();
+        Self {
+            files: files
+                .iter()
+                .map(|(entry, _)| (entry.id, entry.path.clone()))
+                .collect(),
+            dirname: dirname.to_string(),
+            pairs,
+        }
+    }
+
+    fn is_current(&self, files: &[(&Entry, &str)], dirname: &str) -> bool {
+        self.dirname == dirname
+            && self.files.len() == files.len()
+            && self
+                .files
+                .iter()
+                .zip(files)
+                .all(|((id, path), (entry, _))| *id == entry.id && *path == entry.path)
+    }
 }
 
 struct VisibleEntriesForWorktree {
@@ -192,6 +276,7 @@ pub struct ProjectPanel {
     _dragged_entry_destination: Option<Arc<Path>>,
     workspace: WeakEntity<Workspace>,
     file_nesting_patterns: Option<Arc<FileNestingPatterns>>,
+    file_nesting_cache: Arc<Mutex<FileNestingCache>>,
     file_nesting_expand: bool,
     diagnostics: HashMap<(WorktreeId, Arc<RelPath>), DiagnosticSeverity>,
     diagnostic_counts: HashMap<(WorktreeId, Arc<RelPath>), DiagnosticCount>,
@@ -901,8 +986,9 @@ impl ProjectPanel {
             let mut project_panel_settings = *ProjectPanelSettings::get_global(cx);
             let mut file_nesting_settings = FileNestingSettings::get_global(cx).clone();
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
-                let new_file_nesting_settings = FileNestingSettings::get_global(cx).clone();
-                if file_nesting_settings != new_file_nesting_settings {
+                let new_file_nesting_settings = FileNestingSettings::get_global(cx);
+                if *new_file_nesting_settings != file_nesting_settings {
+                    let new_file_nesting_settings = new_file_nesting_settings.clone();
                     if file_nesting_settings.expand != new_file_nesting_settings.expand {
                         // The default changed: re-apply it to every known
                         // nesting parent. Parents toggled afterwards are
@@ -925,9 +1011,11 @@ impl ProjectPanel {
                             }
                         }
                     }
+                    this.file_nesting_patterns =
+                        build_file_nesting_patterns(&new_file_nesting_settings);
+                    this.file_nesting_cache = Arc::default();
+                    this.file_nesting_expand = new_file_nesting_settings.expand;
                     file_nesting_settings = new_file_nesting_settings;
-                    this.file_nesting_patterns = build_file_nesting_patterns(cx);
-                    this.file_nesting_expand = FileNestingSettings::get_global(cx).expand;
                     this.update_visible_entries(None, false, false, window, cx);
                     cx.notify();
                 }
@@ -975,7 +1063,10 @@ impl ProjectPanel {
                 clipboard: None,
                 _dragged_entry_destination: None,
                 workspace: workspace.weak_handle(),
-                file_nesting_patterns: build_file_nesting_patterns(cx),
+                file_nesting_patterns: build_file_nesting_patterns(
+                    FileNestingSettings::get_global(cx),
+                ),
+                file_nesting_cache: Arc::default(),
                 file_nesting_expand: FileNestingSettings::get_global(cx).expand,
                 diagnostics: Default::default(),
                 diagnostic_counts: Default::default(),
@@ -1631,7 +1722,12 @@ impl ProjectPanel {
             return;
         }
         let worktree_id = worktree.id();
-        let nesting_parent = self.nesting_parent_of(worktree_id, entry.id);
+        // A nesting parent is a file, so the directory loop below would skip
+        // it and collapse the containing directory instead.
+        let nesting_parent = self.nesting_parent_of(worktree_id, entry.id).or_else(|| {
+            self.is_nested_parent(worktree_id, entry.id)
+                .then_some(entry.id)
+        });
         let expanded_dir_ids =
             if let Some(expanded_dir_ids) = self.state.expanded_dir_ids.get_mut(&worktree_id) {
                 expanded_dir_ids
@@ -1951,25 +2047,14 @@ impl ProjectPanel {
                     }
                 }
 
-                // A nested file stays hidden unless its nesting parent expands
-                // too. Only this one file is resolved, so this stays cheap.
-                if let Some(patterns) = &self.file_nesting_patterns
-                    && let Some(entry) = worktree.entry_for_id(entry_id)
-                    && entry.is_file()
-                    && let Some(dir_path) = entry.path.parent()
-                {
-                    let settings = ProjectPanelSettings::get_global(cx);
-                    if let Some(parent_id) = dir_nesting_parent_of(
-                        patterns,
-                        &worktree.snapshot(),
-                        dir_path,
-                        entry_id,
-                        settings.hide_gitignore,
-                        settings.hide_hidden,
-                    ) && let Err(ix) = expanded_dir_ids.binary_search(&parent_id)
-                    {
-                        expanded_dir_ids.insert(ix, parent_id);
-                    }
+                if let Some(entry) = worktree.entry_for_id(entry_id) {
+                    expand_nesting_parent(
+                        self.file_nesting_patterns.as_deref(),
+                        worktree,
+                        entry,
+                        expanded_dir_ids,
+                        ProjectPanelSettings::get_global(cx),
+                    );
                 }
             }
         });
@@ -4827,11 +4912,22 @@ impl ProjectPanel {
         let hide_root = settings.hide_root && visible_worktrees.len() == 1;
         let hide_hidden = settings.hide_hidden;
         let file_nesting_patterns = self.file_nesting_patterns.clone();
+        let file_nesting_cache = self.file_nesting_cache.clone();
         let file_nesting_expand = self.file_nesting_expand;
 
         let visible_entries_task = cx.spawn_in(window, async move |this, cx| {
             let new_state = cx
                 .background_spawn(async move {
+                    // Every cached value is a complete directory result, so the
+                    // cache is still valid after a panic poisoned the lock.
+                    let mut file_nesting_cache = file_nesting_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    file_nesting_cache.worktrees.retain(|worktree_id, _| {
+                        visible_worktrees
+                            .iter()
+                            .any(|(snapshot, _)| snapshot.id() == *worktree_id)
+                    });
                     for (worktree_snapshot, is_local) in visible_worktrees {
                         let worktree_id = worktree_snapshot.id();
 
@@ -4853,33 +4949,18 @@ impl ProjectPanel {
                         let mut entry_iter =
                             GitTraversal::new(&repo_snapshots, worktree_snapshot.entries(true, 0));
                         let mut auto_folded_ancestors = vec![];
-                        let mut nesting = FileNesting::default();
-                        if let Some(patterns) = &file_nesting_patterns {
-                            // Compute nesting for every directory up front: the
-                            // traversal below skips collapsed subtrees, but the
-                            // nesting map must still cover them so that
-                            // collapse/expand-all, reveal, and depth computation
-                            // keep working while collapsed.
-                            let mut nested_dirs = HashSet::<Arc<RelPath>>::default();
-                            for snapshot_entry in worktree_snapshot.entries(true, 0) {
-                                if snapshot_entry.is_file()
-                                    && let Some(dir_path) = snapshot_entry.path.parent()
-                                {
-                                    nested_dirs.insert(dir_path.into());
-                                }
-                            }
-                            for dir_path in &nested_dirs {
-                                for (child_id, parent_id) in dir_nesting_pairs(
+                        let nesting = file_nesting_patterns
+                            .as_ref()
+                            .map(|patterns| {
+                                file_nesting_cache.worktree_nesting(
                                     patterns,
                                     &worktree_snapshot,
-                                    dir_path,
                                     hide_gitignore,
                                     hide_hidden,
-                                ) {
-                                    nesting.child_to_parent.insert(child_id, parent_id);
-                                    nesting.parents.insert(parent_id);
-                                }
-                            }
+                                )
+                            })
+                            .unwrap_or_default();
+                        if !nesting.parents.is_empty() {
                             // Apply the `expand` default to newly seen parents
                             // before entries are filtered below, so it takes
                             // effect in this same update.
@@ -5302,28 +5383,13 @@ impl ProjectPanel {
                 let worktree = worktree.read(cx);
 
                 if let Some(mut entry) = worktree.entry_for_id(entry_id) {
-                    // Only the parent of this one file is resolved, using the
-                    // current snapshot. Mapping the whole directory here would
-                    // block the UI thread in large directories; that full
-                    // computation already happens on a background thread in
-                    // `update_visible_entries`.
-                    if let Some(patterns) = &self.file_nesting_patterns
-                        && entry.is_file()
-                        && let Some(dir_path) = entry.path.parent()
-                    {
-                        let settings = ProjectPanelSettings::get_global(cx);
-                        if let Some(parent_id) = dir_nesting_parent_of(
-                            patterns,
-                            &worktree.snapshot(),
-                            dir_path,
-                            entry_id,
-                            settings.hide_gitignore,
-                            settings.hide_hidden,
-                        ) && let Err(ix) = expanded_dir_ids.binary_search(&parent_id)
-                        {
-                            expanded_dir_ids.insert(ix, parent_id);
-                        }
-                    }
+                    expand_nesting_parent(
+                        self.file_nesting_patterns.as_deref(),
+                        worktree,
+                        entry,
+                        expanded_dir_ids,
+                        ProjectPanelSettings::get_global(cx),
+                    );
                     loop {
                         if entry.is_dir()
                             && let Err(ix) = expanded_dir_ids.binary_search(&entry.id)
@@ -8747,8 +8813,7 @@ pub fn par_sort_worktree_entries(
     entries.par_sort_by(|lhs, rhs| cmp_worktree_entries(lhs, rhs, &mode, &order));
 }
 
-fn build_file_nesting_patterns(cx: &App) -> Option<Arc<FileNestingPatterns>> {
-    let settings = FileNestingSettings::get_global(cx);
+fn build_file_nesting_patterns(settings: &FileNestingSettings) -> Option<Arc<FileNestingPatterns>> {
     if !settings.enabled {
         return None;
     }
@@ -8756,66 +8821,71 @@ fn build_file_nesting_patterns(cx: &App) -> Option<Arc<FileNestingPatterns>> {
     (!patterns.is_empty()).then(|| Arc::new(patterns))
 }
 
-/// Finds the nesting parent of one file within its directory, resolving
-/// transitively to the root ancestor. Only the file's ancestors are explored,
-/// so this stays cheap enough for the UI thread (unlike [`dir_nesting_pairs`],
-/// which maps the whole directory on a background thread).
-fn dir_nesting_parent_of(
+/// Files of one directory that take part in nesting, with their names.
+fn nesting_candidates<'a>(
+    snapshot: &'a WorktreeSnapshot,
+    dir_path: &'a RelPath,
+    hide_gitignore: bool,
+    hide_hidden: bool,
+) -> Vec<(&'a Entry, &'a str)> {
+    snapshot
+        .child_entries(dir_path)
+        .filter(|entry| entry.is_file() && is_entry_shown(entry, hide_gitignore, hide_hidden))
+        .filter_map(|entry| Some((entry, entry.path.file_name()?)))
+        .collect()
+}
+
+fn nesting_dirname<'a>(snapshot: &'a WorktreeSnapshot, dir_path: &'a RelPath) -> &'a str {
+    dir_path
+        .file_name()
+        .unwrap_or_else(|| snapshot.root_name_str())
+}
+
+/// Expands the nesting parent of `entry` if it is a nested file, so that the
+/// file becomes visible. Only this file's ancestors are resolved, which keeps
+/// this cheap enough for the UI thread; mapping whole directories happens on a
+/// background thread in `update_visible_entries`.
+fn expand_nesting_parent(
+    patterns: Option<&FileNestingPatterns>,
+    snapshot: &WorktreeSnapshot,
+    entry: &Entry,
+    expanded_dir_ids: &mut Vec<ProjectEntryId>,
+    settings: &ProjectPanelSettings,
+) {
+    let Some(parent_id) = patterns.and_then(|patterns| {
+        nesting_parent_of_file(
+            patterns,
+            snapshot,
+            entry,
+            settings.hide_gitignore,
+            settings.hide_hidden,
+        )
+    }) else {
+        return;
+    };
+    if let Err(ix) = expanded_dir_ids.binary_search(&parent_id) {
+        expanded_dir_ids.insert(ix, parent_id);
+    }
+}
+
+fn nesting_parent_of_file(
     patterns: &FileNestingPatterns,
     snapshot: &WorktreeSnapshot,
-    dir_path: &RelPath,
-    entry_id: ProjectEntryId,
+    entry: &Entry,
     hide_gitignore: bool,
     hide_hidden: bool,
 ) -> Option<ProjectEntryId> {
-    let files: Vec<(ProjectEntryId, &str)> = snapshot
-        .child_entries(dir_path)
-        .filter(|entry| {
-            entry.is_file()
-                && (!hide_gitignore || !entry.is_ignored)
-                && (!hide_hidden || !entry.is_hidden)
-        })
-        .filter_map(|entry| Some((entry.id, entry.path.file_name()?)))
-        .collect();
+    if !entry.is_file() {
+        return None;
+    }
+    let dir_path = entry.path.parent()?;
+    let files = nesting_candidates(snapshot, dir_path, hide_gitignore, hide_hidden);
     let names: Vec<&str> = files.iter().map(|(_, name)| *name).collect();
-    let file_index = files.iter().position(|(id, _)| *id == entry_id)?;
-    let dirname = dir_path
-        .file_name()
-        .unwrap_or_else(|| snapshot.root_name_str());
-    let parent_index = patterns.nesting_parent_of(&names, file_index, dirname)?;
-    Some(files.get(parent_index)?.0)
-}
-
-/// Computes the file nesting assignment among the files of one directory,
-/// returning `(child, parent)` entry id pairs.
-fn dir_nesting_pairs(
-    patterns: &FileNestingPatterns,
-    snapshot: &WorktreeSnapshot,
-    dir_path: &RelPath,
-    hide_gitignore: bool,
-    hide_hidden: bool,
-) -> Vec<(ProjectEntryId, ProjectEntryId)> {
-    let files: Vec<(ProjectEntryId, &str)> = snapshot
-        .child_entries(dir_path)
-        .filter(|entry| {
-            entry.is_file()
-                && (!hide_gitignore || !entry.is_ignored)
-                && (!hide_hidden || !entry.is_hidden)
-        })
-        .filter_map(|entry| Some((entry.id, entry.path.file_name()?)))
-        .collect();
-    let names: Vec<&str> = files.iter().map(|(_, name)| *name).collect();
-    let dirname = dir_path
-        .file_name()
-        .unwrap_or_else(|| snapshot.root_name_str());
-    files
-        .iter()
-        .zip(patterns.nesting_parents(&names, dirname))
-        .filter_map(|((child_id, _), parent_index)| {
-            let (parent_id, _) = files.get(parent_index?)?;
-            Some((*child_id, *parent_id))
-        })
-        .collect()
+    let file_index = files.iter().position(|(file, _)| file.id == entry.id)?;
+    let parent_index =
+        patterns.nesting_parent_of(&names, file_index, nesting_dirname(snapshot, dir_path))?;
+    let (parent, _) = files.get(parent_index)?;
+    Some(parent.id)
 }
 
 fn group_nested_children(

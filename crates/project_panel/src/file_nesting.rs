@@ -1,10 +1,8 @@
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use regex::Regex;
 use util::ResultExt as _;
 
 pub struct FileNestingPatterns {
-    /// Sorted by parent pattern so that the nesting assignment does not depend
-    /// on the iteration order of the settings map.
     patterns: Vec<FileNestingPattern>,
 }
 
@@ -13,50 +11,108 @@ struct FileNestingPattern {
     child_patterns: Vec<ChildPattern>,
 }
 
-/// A child template split once on `*`, so matching never re-splits or
-/// recompiles per parent. A single segment means an exact name; two segments
-/// match by literal prefix/suffix without any regex; more segments fall back
-/// to a compiled regex.
-struct ChildPattern {
-    segments: Vec<String>,
+enum ChildPattern {
+    Exact(String),
+    Wildcard(Wildcard),
+}
+
+/// A pattern split on `*`. Matching compares literal segments instead of
+/// compiling a regex, because child templates are expanded separately for
+/// every parent file, and values substituted into them must stay literal.
+struct Wildcard {
+    first: String,
+    middle: Vec<String>,
+    last: String,
 }
 
 impl ChildPattern {
-    fn has_wildcard(&self) -> bool {
-        self.segments.len() > 1
+    fn parse(template: &str) -> Self {
+        let mut segments = template.split('*').map(str::to_string);
+        let first = segments.next().unwrap_or_default();
+        let mut middle: Vec<String> = segments.collect();
+        match middle.pop() {
+            Some(last) => Self::Wildcard(Wildcard {
+                first,
+                middle,
+                last,
+            }),
+            None => Self::Exact(first),
+        }
+    }
+
+    fn matches(&self, values: &TemplateValues, child_name: &str) -> bool {
+        match self {
+            Self::Exact(template) => values.expand(template) == child_name,
+            Self::Wildcard(wildcard) => wildcard.expand(values).matches(child_name),
+        }
+    }
+}
+
+impl Wildcard {
+    fn expand(&self, values: &TemplateValues) -> Self {
+        Self {
+            first: values.expand(&self.first),
+            middle: self
+                .middle
+                .iter()
+                .map(|segment| values.expand(segment))
+                .collect(),
+            last: values.expand(&self.last),
+        }
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        let Some(rest) = name.strip_prefix(self.first.as_str()) else {
+            return false;
+        };
+        let Some(mut rest) = rest.strip_suffix(self.last.as_str()) else {
+            return false;
+        };
+        // With only `*` wildcards, taking the leftmost occurrence of each
+        // middle segment never rules out a match that a later one would allow.
+        for segment in &self.middle {
+            let Some((_, after)) = rest.split_once(segment.as_str()) else {
+                return false;
+            };
+            rest = after;
+        }
+        true
+    }
+}
+
+impl FileNestingPattern {
+    fn claims(&self, parent_name: &str, child_name: &str, dirname: &str) -> bool {
+        let Some(captures) = self.parent_regex.captures(parent_name) else {
+            return false;
+        };
+        let values = TemplateValues::new(&captures, parent_name, dirname);
+        self.child_patterns
+            .iter()
+            .any(|child_pattern| child_pattern.matches(&values, child_name))
     }
 }
 
 impl FileNestingPatterns {
     pub fn new(patterns: &HashMap<String, String>) -> Self {
-        let mut compiled = patterns
+        let patterns = patterns
             .iter()
             .filter_map(|(parent_pattern, child_patterns)| {
-                let parent_regex = compile_wildcard_pattern(parent_pattern, true)?;
-                let child_patterns = child_patterns
+                let child_patterns: Vec<ChildPattern> = child_patterns
                     .split(',')
-                    .map(|child| child.trim().to_string())
+                    .map(str::trim)
                     .filter(|child| !child.is_empty())
-                    .map(|child| ChildPattern {
-                        segments: child.split('*').map(str::to_string).collect(),
-                    })
-                    .collect::<Vec<_>>();
+                    .map(ChildPattern::parse)
+                    .collect();
                 if child_patterns.is_empty() {
                     return None;
                 }
-                Some((
-                    parent_pattern.clone(),
-                    FileNestingPattern {
-                        parent_regex,
-                        child_patterns,
-                    },
-                ))
+                Some(FileNestingPattern {
+                    parent_regex: compile_parent_pattern(parent_pattern)?,
+                    child_patterns,
+                })
             })
-            .collect::<Vec<_>>();
-        compiled.sort_by(|(left, _), (right, _)| left.cmp(right));
-        Self {
-            patterns: compiled.into_iter().map(|(_, pattern)| pattern).collect(),
-        }
+            .collect();
+        Self { patterns }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -73,9 +129,8 @@ impl FileNestingPatterns {
     /// a flat child of its root ancestor. Cycles (including mutual nesting)
     /// resolve to no nesting rather than hanging or panicking.
     pub fn nesting_parents(&self, names: &[&str], dirname: &str) -> Vec<Option<usize>> {
-        let mut parent_of = vec![None; names.len()];
         if self.patterns.is_empty() {
-            return parent_of;
+            return vec![None; names.len()];
         }
 
         let name_to_index: HashMap<&str, usize> = names
@@ -83,100 +138,94 @@ impl FileNestingPatterns {
             .enumerate()
             .map(|(index, name)| (*name, index))
             .collect();
-        let mut sorted_indices: Vec<usize> = (0..names.len()).collect();
-        sorted_indices.sort_by_key(|index| names[*index]);
 
         // Direct nesting edges, child -> parents. A file may appear here both
         // as a child and as a parent; flattening to roots happens below.
         let mut direct_parents: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
-        let mut add_edge = |child_index: usize, parent_index: usize| {
-            if child_index != parent_index && !direct_parents[child_index].contains(&parent_index) {
-                direct_parents[child_index].push(parent_index);
-            }
-        };
-
-        for &parent_index in &sorted_indices {
+        for (parent_index, parent_name) in names.iter().enumerate() {
             for pattern in &self.patterns {
-                let Some(captures) = pattern.parent_regex.captures(names[parent_index]) else {
+                let Some(captures) = pattern.parent_regex.captures(parent_name) else {
                     continue;
                 };
+                let values = TemplateValues::new(&captures, parent_name, dirname);
                 for child_pattern in &pattern.child_patterns {
-                    if !child_pattern.has_wildcard() {
-                        let child_name = expand_child_template(
-                            &child_pattern.segments[0],
-                            &captures,
-                            names[parent_index],
-                            dirname,
-                        );
-                        if let Some(&child_index) = name_to_index.get(child_name.as_str()) {
-                            add_edge(child_index, parent_index);
+                    match child_pattern {
+                        ChildPattern::Exact(template) => {
+                            if let Some(child_parents) = name_to_index
+                                .get(values.expand(template).as_str())
+                                .and_then(|child_index| direct_parents.get_mut(*child_index))
+                            {
+                                child_parents.push(parent_index);
+                            }
                         }
-                    } else {
-                        // The matcher is built once per parent; scanning every
-                        // file must not re-expand or recompile per candidate.
-                        let Some(matcher) = child_matcher(
-                            &child_pattern.segments,
-                            &captures,
-                            names[parent_index],
-                            dirname,
-                        ) else {
-                            continue;
-                        };
-                        for &child_index in &sorted_indices {
-                            if matcher.matches(names[child_index]) {
-                                add_edge(child_index, parent_index);
+                        ChildPattern::Wildcard(wildcard) => {
+                            // Expanded once per parent, not once per candidate.
+                            let matcher = wildcard.expand(&values);
+                            for (child_parents, child_name) in direct_parents.iter_mut().zip(names)
+                            {
+                                if matcher.matches(child_name) {
+                                    child_parents.push(parent_index);
+                                }
                             }
                         }
                     }
                 }
             }
         }
-
-        for child_index in 0..names.len() {
-            let mut roots =
-                Self::matrix_root_ancestors(child_index, &direct_parents, &mut Vec::new());
-            roots.sort_unstable();
-            roots.dedup();
-            // A file never nests under itself; with no remaining root it is top-level.
-            roots.retain(|root| *root != child_index);
-            if roots.is_empty() {
-                continue;
-            }
-            // A file can match several unrelated parents; VS Code shows it under
-            // each of them. This panel only supports one parent per file, so pick
-            // deterministically by name.
-            roots.sort_by_key(|root| names[*root]);
-            parent_of[child_index] = Some(roots[0]);
+        for (child_index, parents) in direct_parents.iter_mut().enumerate() {
+            parents.retain(|parent| *parent != child_index);
+            parents.sort_unstable();
+            parents.dedup();
         }
 
-        parent_of
+        let mut visited = HashSet::default();
+        let mut roots = Vec::new();
+        direct_parents
+            .iter()
+            .enumerate()
+            .map(|(child_index, parents)| {
+                if parents.is_empty() {
+                    return None;
+                }
+                visited.clear();
+                roots.clear();
+                Self::matrix_root_ancestors(child_index, &direct_parents, &mut visited, &mut roots);
+                preferred_root(&roots, child_index, names)
+            })
+            .collect()
     }
 
     /// All root ancestors of `file` from a precomputed direct-parent matrix.
-    /// `stack` guards against cycles, mirroring VS Code's
-    /// `findAllRootAncestors`.
+    ///
+    /// Like VS Code's `findAllRootAncestors`, files stay in `visited` for the
+    /// whole search instead of only while on the current path. Every root
+    /// reachable through a revisited file was already collected on its first
+    /// visit, and tracking only the current path would enumerate every simple
+    /// path, which is factorial when files claim each other (for example
+    /// `{"*.ts": "*.d.ts"}` makes every `.d.ts` file claim every other one).
     fn matrix_root_ancestors(
         file: usize,
         direct_parents: &[Vec<usize>],
-        stack: &mut Vec<usize>,
-    ) -> Vec<usize> {
-        if stack.contains(&file) {
-            return Vec::new();
+        visited: &mut HashSet<usize>,
+        roots: &mut Vec<usize>,
+    ) {
+        if !visited.insert(file) {
+            return;
         }
-        if direct_parents[file].is_empty() {
-            return vec![file];
+        let Some(parents) = direct_parents.get(file) else {
+            return;
+        };
+        if parents.is_empty() {
+            roots.push(file);
+            return;
         }
-        stack.push(file);
-        let mut roots = Vec::new();
-        for &parent in &direct_parents[file] {
-            roots.extend(Self::matrix_root_ancestors(parent, direct_parents, stack));
+        for &parent in parents {
+            Self::matrix_root_ancestors(parent, direct_parents, visited, roots);
         }
-        stack.pop();
-        roots
     }
 
     /// Index of the file `names[file_index]` nests under, if any, resolving
-    /// transitively to the root ancestor like [`nesting_parents`].
+    /// transitively to the root ancestor like [`Self::nesting_parents`].
     ///
     /// Only the ancestors of one file are explored instead of mapping the
     /// whole directory, so revealing a file stays cheap enough for the UI
@@ -190,193 +239,136 @@ impl FileNestingPatterns {
         if self.patterns.is_empty() || file_index >= names.len() {
             return None;
         }
-        let mut roots = self.root_ancestors_of(names, file_index, dirname, &mut Vec::new());
-        roots.sort_unstable();
-        roots.dedup();
-        roots.retain(|root| *root != file_index);
-        if roots.is_empty() {
-            return None;
-        }
-        roots.sort_by_key(|root| names[*root]);
-        Some(roots[0])
+        let mut roots = Vec::new();
+        self.root_ancestors_of(
+            names,
+            file_index,
+            dirname,
+            &mut HashSet::default(),
+            &mut roots,
+        );
+        preferred_root(&roots, file_index, names)
     }
 
     /// Direct parents of one file: every other file whose patterns claim it.
     fn claiming_parents(&self, names: &[&str], child_index: usize, dirname: &str) -> Vec<usize> {
-        let child_name = names[child_index];
-        let mut parents = Vec::new();
-        for (parent_index, parent_name) in names.iter().enumerate() {
-            if parent_index == child_index {
-                continue;
-            }
-            for pattern in &self.patterns {
-                let Some(captures) = pattern.parent_regex.captures(parent_name) else {
-                    continue;
-                };
-                let claimed = pattern.child_patterns.iter().any(|child_pattern| {
-                    if !child_pattern.has_wildcard() {
-                        expand_child_template(
-                            &child_pattern.segments[0],
-                            &captures,
-                            parent_name,
-                            dirname,
-                        ) == child_name
-                    } else {
-                        child_matcher(&child_pattern.segments, &captures, parent_name, dirname)
-                            .is_some_and(|matcher| matcher.matches(child_name))
-                    }
-                });
-                if claimed {
-                    parents.push(parent_index);
-                    break;
-                }
-            }
-        }
-        parents
+        let Some(child_name) = names.get(child_index) else {
+            return Vec::new();
+        };
+        names
+            .iter()
+            .enumerate()
+            .filter(|(parent_index, parent_name)| {
+                *parent_index != child_index
+                    && self
+                        .patterns
+                        .iter()
+                        .any(|pattern| pattern.claims(parent_name, child_name, dirname))
+            })
+            .map(|(parent_index, _)| parent_index)
+            .collect()
     }
 
-    /// Root ancestors of `file`, resolving direct parents on demand.
-    /// `stack` guards against cycles, mirroring VS Code's
-    /// `findAllRootAncestors`.
+    /// Root ancestors of `file`, resolving direct parents on demand. See
+    /// [`Self::matrix_root_ancestors`] for why `visited` is never popped.
     fn root_ancestors_of(
         &self,
         names: &[&str],
         file: usize,
         dirname: &str,
-        stack: &mut Vec<usize>,
-    ) -> Vec<usize> {
-        if stack.contains(&file) {
-            return Vec::new();
+        visited: &mut HashSet<usize>,
+        roots: &mut Vec<usize>,
+    ) {
+        if !visited.insert(file) {
+            return;
         }
         let direct = self.claiming_parents(names, file, dirname);
         if direct.is_empty() {
-            return vec![file];
+            roots.push(file);
+            return;
         }
-        stack.push(file);
-        let mut roots = Vec::new();
         for parent in direct {
-            roots.extend(self.root_ancestors_of(names, parent, dirname, stack));
-        }
-        stack.pop();
-        roots
-    }
-}
-
-fn expand_child_template(
-    template: &str,
-    captures: &regex::Captures,
-    parent_name: &str,
-    dirname: &str,
-) -> String {
-    let capture = captures.get(1).map_or("", |capture| capture.as_str());
-    let (basename, extname) = parent_name
-        .rfind('.')
-        .filter(|index| *index > 0)
-        .map_or((parent_name, ""), |index| {
-            (&parent_name[..index], &parent_name[index + 1..])
-        });
-    let substitutions = [
-        ("${capture}", capture),
-        ("$(capture)", capture),
-        ("${basename}", basename),
-        ("$(basename)", basename),
-        ("${extname}", extname),
-        ("$(extname)", extname),
-        ("${dirname}", dirname),
-        ("$(dirname)", dirname),
-    ];
-    let mut result = String::with_capacity(template.len());
-    let mut offset = 0;
-    while let Some(suffix) = template.get(offset..)
-        && !suffix.is_empty()
-    {
-        if let Some((token, replacement)) = substitutions
-            .iter()
-            .find(|(token, _)| suffix.starts_with(token))
-        {
-            result.push_str(replacement);
-            offset += token.len();
-        } else if let Some(character) = suffix.chars().next() {
-            result.push(character);
-            offset += character.len_utf8();
-        }
-    }
-    result
-}
-
-/// A child template expanded for one parent file, ready to test candidates.
-/// Built once per parent so directory scans never re-expand or recompile per
-/// candidate file. A single `*` matches by literal prefix/suffix without any
-/// regex; multiple `*` fall back to a compiled regex. Substituted captures
-/// stay literal in both cases.
-enum ChildMatcher {
-    Affix { prefix: String, suffix: String },
-    Pattern(Regex),
-}
-
-impl ChildMatcher {
-    fn matches(&self, child_name: &str) -> bool {
-        match self {
-            Self::Affix { prefix, suffix } => {
-                child_name.len() >= prefix.len() + suffix.len()
-                    && child_name.starts_with(prefix.as_str())
-                    && child_name.ends_with(suffix.as_str())
-            }
-            Self::Pattern(regex) => regex.is_match(child_name),
+            self.root_ancestors_of(names, parent, dirname, visited, roots);
         }
     }
 }
 
-fn child_matcher(
-    segments: &[String],
-    captures: &regex::Captures,
-    parent_name: &str,
-    dirname: &str,
-) -> Option<ChildMatcher> {
-    if segments.len() == 2 {
-        Some(ChildMatcher::Affix {
-            prefix: expand_child_template(segments[0].as_str(), captures, parent_name, dirname),
-            suffix: expand_child_template(segments[1].as_str(), captures, parent_name, dirname),
-        })
-    } else {
-        let template = segments.join("*");
-        Some(ChildMatcher::Pattern(compile_child_pattern(
-            &template,
-            captures,
-            parent_name,
+/// A file can match several unrelated parents and VS Code shows it under each
+/// of them. This panel only supports one parent per file, so pick
+/// deterministically by name, which is unique within a directory.
+fn preferred_root(roots: &[usize], file_index: usize, names: &[&str]) -> Option<usize> {
+    roots
+        .iter()
+        .copied()
+        .filter(|root| *root != file_index)
+        .min_by_key(|root| names.get(*root))
+}
+
+/// The values substituted into child templates for one matching parent file,
+/// computed once per parent rather than once per template.
+struct TemplateValues<'a> {
+    capture: &'a str,
+    basename: &'a str,
+    extname: &'a str,
+    dirname: &'a str,
+}
+
+impl<'a> TemplateValues<'a> {
+    fn new(captures: &regex::Captures<'a>, parent_name: &'a str, dirname: &'a str) -> Self {
+        let (basename, extname) = parent_name
+            .rsplit_once('.')
+            .filter(|(basename, _)| !basename.is_empty())
+            .unwrap_or((parent_name, ""));
+        Self {
+            capture: captures.get(1).map_or("", |capture| capture.as_str()),
+            basename,
+            extname,
             dirname,
-        )?))
+        }
+    }
+
+    fn expand(&self, template: &str) -> String {
+        // Both VS Code spellings are accepted; the leading `$` is consumed by
+        // the split below.
+        let substitutions = [
+            ("{capture}", self.capture),
+            ("(capture)", self.capture),
+            ("{basename}", self.basename),
+            ("(basename)", self.basename),
+            ("{extname}", self.extname),
+            ("(extname)", self.extname),
+            ("{dirname}", self.dirname),
+            ("(dirname)", self.dirname),
+        ];
+        let mut result = String::with_capacity(template.len());
+        let mut rest = template;
+        while let Some((literal, after_dollar)) = rest.split_once('$') {
+            result.push_str(literal);
+            let substitution = substitutions
+                .iter()
+                .find_map(|(token, value)| Some((after_dollar.strip_prefix(token)?, *value)));
+            match substitution {
+                Some((remaining, value)) => {
+                    result.push_str(value);
+                    rest = remaining;
+                }
+                None => {
+                    result.push('$');
+                    rest = after_dollar;
+                }
+            }
+        }
+        result.push_str(rest);
+        result
     }
 }
 
-fn compile_child_pattern(
-    template: &str,
-    captures: &regex::Captures,
-    parent_name: &str,
-    dirname: &str,
-) -> Option<Regex> {
-    let regex_pattern = template
-        .split('*')
-        .map(|segment| {
-            regex::escape(&expand_child_template(
-                segment,
-                captures,
-                parent_name,
-                dirname,
-            ))
-        })
-        .collect::<Vec<_>>()
-        .join(".*");
-    Regex::new(&format!("^{regex_pattern}$")).log_err()
-}
-
-fn compile_wildcard_pattern(pattern: &str, capture: bool) -> Option<Regex> {
-    let wildcard = if capture { "(.*)" } else { ".*" };
+fn compile_parent_pattern(pattern: &str) -> Option<Regex> {
     let regex_pattern = pattern
         .split('*')
         .map(regex::escape)
         .collect::<Vec<_>>()
-        .join(wildcard);
+        .join("(.*)");
     Regex::new(&format!("^{regex_pattern}$")).log_err()
 }
 
@@ -526,6 +518,23 @@ mod tests {
     }
 
     #[test]
+    fn test_multiple_wildcards_in_child_pattern() {
+        let literal_patterns = patterns(&[("main.rs", "*.test.*")]);
+        assert_nesting(
+            &literal_patterns,
+            &["main.rs", "a.test.rs", "test.rs", ".test.", "a.tes.t.rs"],
+            &[("a.test.rs", "main.rs"), (".test.", "main.rs")],
+        );
+
+        let capture_patterns = patterns(&[("*.ts", "$(capture).*.js")]);
+        assert_nesting(
+            &capture_patterns,
+            &["foo.ts", "foo.min.js", "foo.js", "bar.min.js"],
+            &[("foo.min.js", "foo.ts")],
+        );
+    }
+
+    #[test]
     fn test_parent_with_children_nests_transitively() {
         // `a.b.go` nests under `a.go` and `a.b.c.go` nests under both, so
         // transitively everything flattens under the root `a.go`.
@@ -543,6 +552,37 @@ mod tests {
         // nesting rather than an arbitrary winner.
         let patterns = patterns(&[("*.js", "${capture}.js, *.js")]);
         assert_nesting(&patterns, &["foo.js", "bar.js"], &[]);
+    }
+
+    #[test]
+    fn test_mutually_claiming_files_resolve_quickly() {
+        // Every `.d.ts` file matches `*.ts` and claims every other `.d.ts`
+        // file. Exploring every path between them would never finish, so this
+        // guards against regressing to path-based cycle detection.
+        let patterns = patterns(&[("*.ts", "*.d.ts")]);
+        let declaration_names: Vec<String> = (0..20)
+            .map(|index| format!("type{index:02}.d.ts"))
+            .collect();
+
+        let mut names = vec!["index.ts"];
+        names.extend(declaration_names.iter().map(String::as_str));
+        let expected: Vec<(&str, &str)> = declaration_names
+            .iter()
+            .map(|name| (name.as_str(), "index.ts"))
+            .collect();
+        assert_nesting(&patterns, &names, &expected);
+        for file_index in 1..names.len() {
+            assert_eq!(patterns.nesting_parent_of(&names, file_index, ""), Some(0));
+        }
+
+        let cycle_only: Vec<&str> = declaration_names.iter().map(String::as_str).collect();
+        assert_nesting(&patterns, &cycle_only, &[]);
+        for file_index in 0..cycle_only.len() {
+            assert_eq!(
+                patterns.nesting_parent_of(&cycle_only, file_index, ""),
+                None
+            );
+        }
     }
 
     #[test]
