@@ -52,11 +52,15 @@ pub struct FileNestingSettings {
 
 impl Settings for FileNestingSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
-        let file_nesting = content.project_panel.clone().unwrap().file_nesting.unwrap();
+        let file_nesting = content
+            .project_panel
+            .as_ref()
+            .and_then(|project_panel| project_panel.file_nesting.as_ref())
+            .unwrap();
         Self {
             enabled: file_nesting.enabled.unwrap(),
             expand: file_nesting.expand.unwrap(),
-            patterns: file_nesting.patterns.unwrap(),
+            patterns: file_nesting.patterns.clone().unwrap(),
         }
     }
 }

@@ -13285,6 +13285,82 @@ async fn test_file_nesting_keyboard_navigation(cx: &mut gpui::TestAppContext) {
         visible_entries_as_strings(&panel, 0..10, cx),
         &["v root", "      foo.ts  <== selected"]
     );
+
+    // Collapsing an expanded nesting parent collapses only its own group,
+    // not the directory containing it.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.expand_selected_entry(&ExpandSelectedEntry, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, cx),
+        &["v root", "      foo.ts  <== selected", "          foo.js"]
+    );
+    panel.update_in(cx, |panel, window, cx| {
+        panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, cx),
+        &["v root", "      foo.ts  <== selected"]
+    );
+
+    // Once the group is collapsed, collapsing again moves on to the directory.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, cx),
+        &["> root  <== selected"]
+    );
+}
+
+#[gpui::test]
+async fn test_file_nesting_updates_when_files_change(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    set_file_nesting_settings(cx, true, true, &[("*.ts", "${capture}.js")]);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "foo.ts": "",
+            "bar.js": "",
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = window
+        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, cx),
+        &["v root", "      bar.js", "      foo.ts"]
+    );
+
+    // Nesting is cached per directory, so a changed directory must be
+    // recomputed rather than served from the cache.
+    fs.insert_file(path!("/root/foo.js"), Vec::new()).await;
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, cx),
+        &["v root", "      bar.js", "      foo.ts", "          foo.js"]
+    );
+
+    fs.remove_file(path!("/root/foo.ts").as_ref(), Default::default())
+        .await
+        .unwrap();
+    fs.insert_file(path!("/root/bar.ts"), Vec::new()).await;
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, cx),
+        &["v root", "      bar.ts", "          bar.js", "      foo.js"]
+    );
 }
 
 #[gpui::test]
