@@ -13077,6 +13077,24 @@ async fn test_focus_follows_mouse_keeps_rename_and_context_menu_open(
     });
 }
 
+fn simulate_double_click(cx: &mut VisualTestContext, position: gpui::Point<Pixels>) {
+    for click_count in 1..=2 {
+        cx.simulate_event(gpui::MouseDownEvent {
+            position,
+            modifiers: Modifiers::none(),
+            button: gpui::MouseButton::Left,
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position,
+            modifiers: Modifiers::none(),
+            button: gpui::MouseButton::Left,
+            click_count,
+        });
+    }
+}
+
 fn set_file_nesting_settings(
     cx: &mut TestAppContext,
     enabled: bool,
@@ -13531,6 +13549,13 @@ async fn test_file_nesting_parent_controls_remain_usable(cx: &mut gpui::TestAppC
     cx.simulate_click(parent_bounds.center(), Modifiers::none());
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, &mut cx),
+        &["v root", "      foo.ts  <== selected  <== marked"],
+        "a single click only opens the parent file"
+    );
+
+    simulate_double_click(&mut cx, parent_bounds.center());
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, &mut cx),
         &[
             "v root",
             "      foo.ts  <== selected  <== marked",
@@ -13539,6 +13564,17 @@ async fn test_file_nesting_parent_controls_remain_usable(cx: &mut gpui::TestAppC
     );
 
     cx.simulate_click(parent_bounds.center(), Modifiers::none());
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, &mut cx),
+        &[
+            "v root",
+            "      foo.ts  <== selected  <== marked",
+            "          foo.js"
+        ],
+        "a single click keeps an expanded parent expanded"
+    );
+
+    simulate_double_click(&mut cx, parent_bounds.center());
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, &mut cx),
         &["v root", "      foo.ts  <== selected  <== marked"]
@@ -13554,9 +13590,26 @@ async fn test_file_nesting_parent_controls_remain_usable(cx: &mut gpui::TestAppC
         ]
     );
 
-    assert!(
-        cx.debug_bounds("ICON-ChevronDown").is_some(),
-        "expanded nested parent should keep a visible disclosure"
+    let chevron_bounds = cx
+        .debug_bounds("ICON-ChevronDown")
+        .expect("expanded nested parent should keep a visible disclosure");
+    cx.simulate_click(chevron_bounds.center(), Modifiers::none());
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, &mut cx),
+        &["v root", "      foo.ts  <== selected  <== marked"]
+    );
+
+    let chevron_bounds = cx
+        .debug_bounds("ICON-ChevronRight")
+        .expect("collapsed nested parent should keep a visible disclosure");
+    cx.simulate_click(chevron_bounds.center(), Modifiers::none());
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, &mut cx),
+        &[
+            "v root",
+            "      foo.ts  <== selected  <== marked",
+            "          foo.js"
+        ]
     );
 }
 

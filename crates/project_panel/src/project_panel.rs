@@ -7007,7 +7007,7 @@ impl ProjectPanel {
                         let preview_tabs_enabled =
                             PreviewTabsSettings::get_global(cx).enable_preview_from_project_panel;
                         let click_count = event.click_count();
-                        if is_nested_parent && click_count == 1 {
+                        if is_nested_parent && click_count == 2 {
                             project_panel.toggle_expanded(entry_id, window, cx);
                         }
                         let focus_opened_item = click_count > 1;
@@ -8197,7 +8197,12 @@ impl Render for ProjectPanel {
                                          active_indent_guide: &IndentGuideLayout,
                                          window,
                                          cx| {
+                                            // Plain clicks fall through to the entry
+                                            // below, e.g. a nested file's disclosure,
+                                            // which overlaps its parent's guide.
                                             if window.modifiers().secondary(cx) {
+                                                cx.stop_propagation();
+                                                window.prevent_default();
                                                 let ix = active_indent_guide.offset.y;
                                                 let Some((target_entry, worktree)) = maybe!({
                                                     let (worktree_id, entry) =

@@ -72,6 +72,9 @@ impl IndentGuides {
     }
 
     /// Sets the callback that will be called when the user clicks on an indent guide.
+    ///
+    /// The click still reaches the elements under the guide unless the callback
+    /// calls `cx.stop_propagation()`.
     pub fn on_click(
         mut self,
         on_click: impl Fn(&IndentGuideLayout, &mut Window, &mut App) + 'static,
@@ -376,9 +379,6 @@ impl Element for IndentGuidesElement {
 
                             let active_indent_guide = &indent_guides[active_hitbox_ix].layout;
                             on_hovered_indent_guide_click(active_indent_guide, window, cx);
-
-                            cx.stop_propagation();
-                            window.prevent_default();
                         }
                     }
                 });
